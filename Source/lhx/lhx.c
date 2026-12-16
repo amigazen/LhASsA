@@ -339,7 +339,8 @@ int main(int argc, char *argv[])
 
             arc_pats[0] = args->archive;
             arc_pats[1] = NULL;
-            archives = lhx_expand_file_args(arc_pats, &xerr);
+            /* Archive patterns never descend into drawers. */
+            archives = lhx_expand_file_args(arc_pats, 0, &xerr);
             if (archives == NULL) {
                 rc = (xerr == ERROR_BREAK) ? RETURN_WARN : RETURN_FAIL;
             } else {
@@ -368,6 +369,7 @@ int main(int argc, char *argv[])
                         rc = onerc;
                     }
                 }
+                lhx_free_file_list(archives);
             }
         } else if (args->list) {
             rc = lhx_cmd_list(args);

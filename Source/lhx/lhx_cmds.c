@@ -398,7 +398,11 @@ static void lhx_delete_basename_matches(struct LhArchive *arc,
     FreeMem(st.list, list_sz);
 }
 
-LONG lhx_cmd_add(struct LhxArgs *args)
+/*
+ * Worker for ADD: args->files is the fully expanded, NULL-terminated file
+ * list (wildcards resolved, drawers flattened).  The caller owns the list.
+ */
+static LONG lhx_add_expanded(struct LhxArgs *args)
 {
     struct LhArchive *arc;
     struct LhArchive *probe;
@@ -412,23 +416,11 @@ LONG lhx_cmd_add(struct LhxArgs *args)
     BPTR flock;
     BPTR elock;
     struct FileInfoBlock *fib;
-    struct TagItem tags[5];
+    struct TagItem tags[6];
     ULONG n;
-    STRPTR *files;
-    LONG xerr;
     char *nameheap;
     UBYTE *replace;
     STRPTR arcname;
-
-    if (!args->files || !args->files[0]) {
-        lhx_print_error((STRPTR)"ADD requires FILES", 0);
-        return RETURN_FAIL;
-    }
-    files = lhx_expand_file_args(args->files, &xerr);
-    if (files == NULL) {
-        return (xerr == ERROR_BREAK) ? RETURN_WARN : RETURN_FAIL;
-    }
-    args->files = files;
 
     nfiles = 0;
     while (args->files[nfiles] != NULL) {
@@ -580,7 +572,15 @@ LONG lhx_cmd_add(struct LhxArgs *args)
             }
         }
 
+        /*
+         * lh.library's LhAddEntryA defaults to -lh0- (store) when no
+         * method tag is given, so request LH5 explicitly.  The engine
+         * falls back to store per member if LH5 does not shrink it.
+         */
         n = 0;
+        tags[n].ti_Tag = LHADD_Method;
+        tags[n].ti_Data = 5UL;
+        n++;
         flock = Lock(args->files[i], ACCESS_READ);
         if (flock != (BPTR)NULL && Examine(flock, fib)) {
             tags[n].ti_Tag = LHADD_Attrs;
@@ -620,6 +620,39 @@ LONG lhx_cmd_add(struct LhxArgs *args)
     FreeMem(nameheap, (ULONG)nfiles * (ULONG)LHX_PATH_LEN);
     FreeMem(replace, (ULONG)nfiles);
     return RETURN_OK;
+}
+
+/*
+ * ADD: expand FILES (Amiga wildcards; a drawer named in FILES, literally
+ * or via a pattern, means its whole contents, recursively), then add the
+ * resulting files.  The expanded list is released on every exit path.
+ */
+LONG lhx_cmd_add(struct LhxArgs *args)
+{
+    STRPTR *files;
+    STRPTR *orig;
+    LONG xerr;
+    LONG rc;
+
+    if (!args->files || !args->files[0]) {
+        lhx_print_error((STRPTR)"ADD requires FILES", 0);
+        return RETURN_FAIL;
+    }
+    files = lhx_expand_file_args(args->files, 1, &xerr);
+    if (files == NULL) {
+        return (xerr == ERROR_BREAK) ? RETURN_WARN : RETURN_FAIL;
+    }
+    if (files[0] == NULL) {
+        lhx_free_file_list(files);
+        lhx_print_error((STRPTR)"ADD requires FILES", 0);
+        return RETURN_FAIL;
+    }
+    orig = args->files;
+    args->files = files;
+    rc = lhx_add_expanded(args);
+    args->files = orig;
+    lhx_free_file_list(files);
+    return rc;
 }
 
 struct lhx_test_ud {

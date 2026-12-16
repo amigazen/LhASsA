@@ -52,7 +52,8 @@ void lhx_dbg_dump_args(struct LhxArgs *args);
 int lhx_name_matches(STRPTR pattern, STRPTR name);
 int lhx_any_selected(STRPTR name, STRPTR *patterns);
 int lhx_check_break(void);
-STRPTR *lhx_expand_file_args(STRPTR *patterns, LONG *err);
+STRPTR *lhx_expand_file_args(STRPTR *patterns, LONG recurse, LONG *err);
+void lhx_free_file_list(STRPTR *list);
 #ifndef ERROR_BREAK
 #define ERROR_BREAK 304
 #endif

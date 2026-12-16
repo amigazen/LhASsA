@@ -65,7 +65,10 @@
 	    using on-disk capitalisation for each component, unless
 	    NOPATHS is set. A member that already exists under the same
 	    name (case-insensitive) is replaced. ARCHIVE must be a
-	    single path (no wildcards).
+	    single path (no wildcards). If FILES names a drawer (or a
+	    pattern matches one), the whole contents of that drawer are
+	    added, including all sub-drawers, each file being stored as
+	    <drawer>/<sub>/<file>. Empty drawers are not stored.
 
 	TEST (T)
 	    Test CRC integrity of members in ARCHIVE. ARCHIVE may be a
@@ -84,7 +87,8 @@
 	FILES
 	    Zero or more file names or patterns. For LIST, EXTRACT,
 	    TEST, and PRINT these select archive members. For ADD they
-	    are filesystem paths/patterns to store. If omitted, all
+	    are filesystem paths/patterns to store; a drawer name adds
+	    everything inside it, recursively. If omitted, all
 	    members are selected for list/extract/test/print. ADD with
 	    no FILES is an error (unlike classic LhA a, which means
 	    "all files in the current directory").
@@ -143,6 +147,11 @@
 
 	Adds matching source files into Backup.lha, keeping each
 	matched path (with ':' normalised to '/').
+
+	    1> LhX ADD Backup.lha Work:Sources
+
+	Adds every file in the Sources drawer and all its sub-drawers,
+	stored as Work/Sources/<path>.
 
 	    1> LhX ADD Backup.lha SYS/C/LhX NOPATHS
 

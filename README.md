@@ -79,7 +79,7 @@ LhASsA targets **LHA format compatibility** and a large subset of LhA 2.15 behav
 - **`ENV:LHAOPTS`** - applied at startup; `-I` ignores it
 - **Add progress** - `Freezing:` / `Frozen:` lines (packed %% not yet reported mid-compress)
 
-**LhX (AmigaDOS front end)** differs from classic `a` on purpose: ADD stores full command-line paths unless `NOPATHS`, replaces same-named members, and may expand a wild `ARCHIVE` for LIST/EXTRACT/TEST.
+**LhX (AmigaDOS front end)** differs from classic `a` on purpose: ADD stores full command-line paths unless `NOPATHS`, replaces same-named members, adds the whole contents (recursively) of any drawer named in `FILES`, and may expand a wild `ARCHIVE` for LIST/EXTRACT/TEST.
 
 **Still missing / library-limited**
 

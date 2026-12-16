@@ -25,8 +25,6 @@ extern struct DosLibrary *DOSBase;
 extern struct Library *UtilityBase;
 
 #define LHX_PATTERN_BUF 512
-#define LHX_EXPAND_MAX  128
-#define LHX_EXPAND_PATH 160
 #ifndef ERROR_BREAK
 #define ERROR_BREAK 304
 #endif
@@ -359,109 +357,277 @@ int lhx_check_break(void)
 }
 
 /*
- * Expand FILES args with AmigaDOS wildcards (MatchFirst/MatchNext).
- * Non-wild paths are kept as given.  Returns a static NULL-terminated
- * list, or NULL on failure (*err set).  Caller must not FreeMem the list.
+ * Growable, NULL-terminated list of heap-allocated path strings used by
+ * lhx_expand_file_args.  ptrs[cap] is always reserved for the terminator
+ * (the array is allocated MEMF_CLEAR so unused slots are NULL).
  */
-STRPTR *lhx_expand_file_args(STRPTR *patterns, LONG *err)
-{
-    static char expand_bufs[LHX_EXPAND_MAX][LHX_EXPAND_PATH];
-    static STRPTR expand_ptrs[LHX_EXPAND_MAX + 1];
+struct lhx_flist {
+    STRPTR *ptrs;
     LONG n;
+    LONG cap;
+};
+
+/* Deepest drawer nesting we will descend into (guards link cycles). */
+#define LHX_MAX_DEPTH 48
+
+/* Append a copy of path to the list.  Returns 1 on success, 0 if no memory. */
+static int lhx_flist_add(struct lhx_flist *fl, STRPTR path)
+{
+    STRPTR copy;
+    STRPTR *grown;
+    LONG ncap;
+    LONG len;
+    LONG j;
+
+    if (fl->n >= fl->cap) {
+        ncap = (fl->cap == 0) ? 64 : fl->cap * 2;
+        grown = (STRPTR *)AllocVec(
+            (ULONG)(ncap + 1) * (ULONG)sizeof(STRPTR),
+            MEMF_PUBLIC | MEMF_CLEAR);
+        if (grown == NULL) {
+            return 0;
+        }
+        for (j = 0; j < fl->n; j++) {
+            grown[j] = fl->ptrs[j];
+        }
+        if (fl->ptrs != NULL) {
+            FreeVec(fl->ptrs);
+        }
+        fl->ptrs = grown;
+        fl->cap = ncap;
+    }
+    len = 0;
+    while (path[len] != '\0') {
+        len++;
+    }
+    copy = (STRPTR)AllocVec((ULONG)len + 1UL, MEMF_PUBLIC);
+    if (copy == NULL) {
+        return 0;
+    }
+    CopyMem((APTR)path, (APTR)copy, (ULONG)len + 1UL);
+    fl->ptrs[fl->n] = copy;
+    fl->n++;
+    fl->ptrs[fl->n] = NULL;
+    return 1;
+}
+
+/* Release a list returned by lhx_expand_file_args.  NULL is ignored. */
+void lhx_free_file_list(STRPTR *list)
+{
+    LONG i;
+
+    if (list == NULL) {
+        return;
+    }
+    for (i = 0; list[i] != NULL; i++) {
+        FreeVec(list[i]);
+    }
+    FreeVec(list);
+}
+
+/*
+ * Return 1 if path names a drawer (or volume root) we may descend into.
+ * Soft links are not followed.
+ */
+static int lhx_is_drawer(STRPTR path, struct FileInfoBlock *fib)
+{
+    BPTR lock;
+    int result;
+
+    result = 0;
+    lock = Lock(path, ACCESS_READ);
+    if (lock != (BPTR)NULL) {
+        if (Examine(lock, fib) && fib->fib_DirEntryType > 0 &&
+                fib->fib_DirEntryType != ST_SOFTLINK) {
+            result = 1;
+        }
+        UnLock(lock);
+    }
+    return result;
+}
+
+/*
+ * Recursively add every file under drawer dir (depth-first, directory
+ * order).  Child paths are built as dir/name so the stored member names
+ * keep the folder the user typed.  Buffers live on the heap because the
+ * Amiga stack is small.  Returns 1 to continue, 0 on a fatal condition
+ * (out of memory or Ctrl-C), with *err set.  Unreadable drawers are
+ * reported and skipped.
+ */
+static int lhx_walk_drawer(struct lhx_flist *fl, STRPTR dir, LONG depth,
+    LONG *err)
+{
+    BPTR lock;
+    struct FileInfoBlock *fib;
+    STRPTR child;
+    LONG more;
+    int rc;
+
+    if (depth > LHX_MAX_DEPTH) {
+        lhx_print_error((STRPTR)"drawers nested too deeply", 0);
+        return 1;
+    }
+    lock = Lock(dir, ACCESS_READ);
+    if (lock == (BPTR)NULL) {
+        lhx_print_error(dir, IoErr());
+        return 1;
+    }
+    fib = (struct FileInfoBlock *)AllocMem(
+        (ULONG)sizeof(struct FileInfoBlock), MEMF_PUBLIC | MEMF_CLEAR);
+    child = (STRPTR)AllocVec((ULONG)LHX_PATH_LEN, MEMF_PUBLIC);
+    if (fib == NULL || child == NULL) {
+        if (fib != NULL) {
+            FreeMem(fib, (ULONG)sizeof(struct FileInfoBlock));
+        }
+        if (child != NULL) {
+            FreeVec(child);
+        }
+        UnLock(lock);
+        *err = ERROR_NO_FREE_STORE;
+        return 0;
+    }
+
+    rc = 1;
+    if (Examine(lock, fib) && fib->fib_DirEntryType > 0) {
+        more = ExNext(lock, fib);
+        while (more) {
+            if (lhx_check_break()) {
+                *err = ERROR_BREAK;
+                rc = 0;
+                break;
+            }
+            if (!lhx_path_join(child, LHX_PATH_LEN, dir,
+                    (STRPTR)fib->fib_FileName)) {
+                lhx_print_error((STRPTR)fib->fib_FileName,
+                    ERROR_BUFFER_OVERFLOW);
+            } else if (fib->fib_DirEntryType < 0) {
+                if (!lhx_flist_add(fl, child)) {
+                    *err = ERROR_NO_FREE_STORE;
+                    rc = 0;
+                    break;
+                }
+            } else if (fib->fib_DirEntryType == ST_USERDIR) {
+                if (!lhx_walk_drawer(fl, child, depth + 1, err)) {
+                    rc = 0;
+                    break;
+                }
+            }
+            more = ExNext(lock, fib);
+        }
+    }
+
+    FreeVec(child);
+    FreeMem(fib, (ULONG)sizeof(struct FileInfoBlock));
+    UnLock(lock);
+    return rc;
+}
+
+/*
+ * Expand FILES args with AmigaDOS wildcards (MatchFirst/MatchNext).
+ * Non-wild paths are kept as given.  When recurse is non-zero, a drawer
+ * named literally (SYS/C) or matched by a wildcard (SYS/#?) is replaced
+ * by every file beneath it; otherwise drawers are skipped.  Returns a
+ * NULL-terminated list the caller must release with lhx_free_file_list,
+ * or NULL on failure (*err set).
+ */
+STRPTR *lhx_expand_file_args(STRPTR *patterns, LONG recurse, LONG *err)
+{
+    struct lhx_flist fl;
     LONG i;
     LONG wild;
     LONG merr;
+    LONG type;
+    LONG werr;
+    int ok;
     UBYTE parsed[LHX_PATTERN_BUF];
     struct AnchorPath *ap;
+    struct FileInfoBlock *fib;
+    STRPTR name;
     ULONG apsize;
 
     if (err) {
         *err = 0;
     }
-    n = 0;
+    fl.ptrs = NULL;
+    fl.n = 0;
+    fl.cap = 0;
+    werr = 0;
     if (!patterns) {
-        expand_ptrs[0] = NULL;
-        return expand_ptrs;
+        return (STRPTR *)AllocVec((ULONG)sizeof(STRPTR),
+            MEMF_PUBLIC | MEMF_CLEAR);
     }
 
-    apsize = (ULONG)sizeof(struct AnchorPath) + (ULONG)LHX_EXPAND_PATH;
-    ap = (struct AnchorPath *)AllocVec(apsize, MEMF_CLEAR);
-    if (ap == NULL) {
+    apsize = (ULONG)sizeof(struct AnchorPath) + (ULONG)LHX_PATH_LEN;
+    ap = (struct AnchorPath *)AllocVec(apsize, MEMF_PUBLIC | MEMF_CLEAR);
+    fib = (struct FileInfoBlock *)AllocMem(
+        (ULONG)sizeof(struct FileInfoBlock), MEMF_PUBLIC | MEMF_CLEAR);
+    if (ap == NULL || fib == NULL) {
+        if (ap != NULL) {
+            FreeVec(ap);
+        }
+        if (fib != NULL) {
+            FreeMem(fib, (ULONG)sizeof(struct FileInfoBlock));
+        }
         if (err) {
             *err = ERROR_NO_FREE_STORE;
         }
+        lhx_print_error((STRPTR)"out of memory", 0);
         return NULL;
     }
     ap->ap_BreakBits = SIGBREAKF_CTRL_C;
-    ap->ap_Strlen = (WORD)LHX_EXPAND_PATH;
+    ap->ap_Strlen = (WORD)LHX_PATH_LEN;
 
-    for (i = 0; patterns[i] != NULL; i++) {
+    ok = 1;
+    for (i = 0; ok && patterns[i] != NULL; i++) {
         if (lhx_check_break()) {
-            FreeVec(ap);
-            if (err) {
-                *err = ERROR_BREAK;
-            }
-            Printf("LhX: *** Break\n", 0);
-            Flush(Output());
-            return NULL;
+            werr = ERROR_BREAK;
+            ok = 0;
+            break;
         }
 
         wild = ParsePatternNoCase(patterns[i], parsed, (LONG)sizeof(parsed));
         if (wild <= 0) {
             /* Literal path (or parse error treated as literal). */
-            if (n >= LHX_EXPAND_MAX) {
-                FreeVec(ap);
-                if (err) {
-                    *err = ERROR_NO_FREE_STORE;
+            if (recurse && lhx_is_drawer(patterns[i], fib)) {
+                if (!lhx_walk_drawer(&fl, patterns[i], 0, &werr)) {
+                    ok = 0;
                 }
-                lhx_print_error((STRPTR)"too many files after wildcard expand",
-                    0);
-                return NULL;
+            } else if (!lhx_flist_add(&fl, patterns[i])) {
+                werr = ERROR_NO_FREE_STORE;
+                ok = 0;
             }
-            Strncpy(expand_bufs[n], patterns[i], LHX_EXPAND_PATH);
-            expand_ptrs[n] = (STRPTR)expand_bufs[n];
-            n++;
             continue;
         }
 
         merr = MatchFirst(patterns[i], ap);
-        while (merr == 0) {
+        while (ok && merr == 0) {
             if (lhx_check_break()) {
-                MatchEnd(ap);
-                FreeVec(ap);
-                if (err) {
-                    *err = ERROR_BREAK;
-                }
-                Printf("LhX: *** Break\n", 0);
-                Flush(Output());
-                return NULL;
+                werr = ERROR_BREAK;
+                ok = 0;
+                break;
             }
-            /* Files only; skip drawers. */
-            if (ap->ap_Info.fib_DirEntryType < 0) {
-                if (n >= LHX_EXPAND_MAX) {
-                    MatchEnd(ap);
-                    FreeVec(ap);
-                    if (err) {
-                        *err = ERROR_NO_FREE_STORE;
-                    }
-                    lhx_print_error(
-                        (STRPTR)"too many files after wildcard expand", 0);
-                    return NULL;
+            if (ap->ap_Buf[0] != '\0') {
+                name = (STRPTR)ap->ap_Buf;
+            } else {
+                name = (STRPTR)ap->ap_Info.fib_FileName;
+            }
+            type = ap->ap_Info.fib_DirEntryType;
+            if (type < 0) {
+                if (!lhx_flist_add(&fl, name)) {
+                    werr = ERROR_NO_FREE_STORE;
+                    ok = 0;
+                    break;
                 }
-                if (ap->ap_Buf[0] != '\0') {
-                    Strncpy(expand_bufs[n], (STRPTR)ap->ap_Buf,
-                        LHX_EXPAND_PATH);
-                } else {
-                    Strncpy(expand_bufs[n],
-                        (STRPTR)ap->ap_Info.fib_FileName, LHX_EXPAND_PATH);
+            } else if (recurse && type > 0 && type != ST_SOFTLINK) {
+                if (!lhx_walk_drawer(&fl, name, 0, &werr)) {
+                    ok = 0;
+                    break;
                 }
-                expand_ptrs[n] = (STRPTR)expand_bufs[n];
-                n++;
             }
             merr = MatchNext(ap);
         }
         MatchEnd(ap);
-        if (merr != ERROR_NO_MORE_ENTRIES && merr != 0) {
+        if (ok && merr != ERROR_NO_MORE_ENTRIES && merr != 0) {
             /*
              * No match for this pattern is a warning for ADD; keep going
              * so other patterns still expand.
@@ -473,19 +639,34 @@ STRPTR *lhx_expand_file_args(STRPTR *patterns, LONG *err)
         /* Reset anchor for next pattern. */
         memset(ap, 0, (size_t)apsize);
         ap->ap_BreakBits = SIGBREAKF_CTRL_C;
-        ap->ap_Strlen = (WORD)LHX_EXPAND_PATH;
+        ap->ap_Strlen = (WORD)LHX_PATH_LEN;
     }
 
     FreeVec(ap);
-    expand_ptrs[n] = NULL;
-    if (n == 0) {
+    FreeMem(fib, (ULONG)sizeof(struct FileInfoBlock));
+
+    if (!ok) {
+        lhx_free_file_list(fl.ptrs);
+        if (err) {
+            *err = werr;
+        }
+        if (werr == ERROR_BREAK) {
+            Printf("LhX: *** Break\n", 0);
+            Flush(Output());
+        } else if (werr == ERROR_NO_FREE_STORE) {
+            lhx_print_error((STRPTR)"out of memory", 0);
+        }
+        return NULL;
+    }
+    if (fl.n == 0) {
+        lhx_free_file_list(fl.ptrs);
         if (err) {
             *err = ERROR_OBJECT_NOT_FOUND;
         }
         lhx_print_error((STRPTR)"no files matched", 0);
         return NULL;
     }
-    return expand_ptrs;
+    return fl.ptrs;
 }
 
 /*
