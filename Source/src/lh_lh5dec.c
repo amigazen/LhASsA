@@ -403,7 +403,8 @@ static unsigned short lh5_decode_c(struct lh5_dec *d)
             }
             mask >>= 1;
         } while (j >= LH5_NC);
-        lh5_fillbuf(d, d->c_len[j]);
+        /* The first 12 bits were consumed above; take only the remainder. */
+        lh5_fillbuf(d, (unsigned int)(d->c_len[j] - 12));
     }
     return j;
 }
@@ -430,7 +431,8 @@ static unsigned short lh5_decode_p(struct lh5_dec *d)
             }
             mask >>= 1;
         } while (j >= (unsigned short)d->np);
-        lh5_fillbuf(d, d->pt_len[j]);
+        /* The first 8 bits were consumed above; take only the remainder. */
+        lh5_fillbuf(d, (unsigned int)(d->pt_len[j] - 8));
     }
     if (j != 0) {
         nbits = (unsigned int)(j - 1);

@@ -1498,6 +1498,155 @@ lt_test_lh5_hash_stress(VOID)
 }
 
 /*
+ * Long-Huffman-code regression (LH4..LH7 decoder).
+ *
+ * The decoder resolves codes up to 12 bits (C) / 8 bits (P) from a direct
+ * peek table and walks a tree for anything longer.  Small payloads never
+ * leave the direct table, so they cannot catch a bug in the tree-walk
+ * path (a rewrite once consumed the first 12/8 bits twice, which broke
+ * ToolManager2_1bin.lha but passed every small test).
+ *
+ * This payload forces long codes in both tables:
+ *   - first half: geometric byte distribution (symbol k has p = 2^-(k+1)),
+ *     so rare literals get C codes well past 12 bits;
+ *   - second half: matches copied from random distances 1..8000, so the
+ *     low position classes are rare and get P codes past 8 bits.
+ *
+ * Uses LhCompress/LhDecompress directly.  The archive writer falls back to
+ * -lh0- when its decode-verify fails, which would hide the very bug this
+ * test exists to catch.
+ */
+#define LT_LONG_SZ    131072L
+#define LT_LONG_HALF  65536L
+#define LT_LONG_SLACK 1024L
+
+static ULONG
+lt_lcg(ULONG *seed)
+{
+    *seed = *seed * 1664525UL + 1013904223UL;
+    return *seed >> 8;
+}
+
+static UBYTE
+lt_geom_byte(ULONG *seed, UBYTE base)
+{
+    ULONG r;
+    UBYTE s;
+
+    r = lt_lcg(seed);
+    s = 0;
+    while ((r & 1UL) != 0UL && s < 20) {
+        s++;
+        r >>= 1;
+    }
+    return (UBYTE)(base + s);
+}
+
+static VOID
+lt_fill_longcodes(UBYTE *buf, LONG len)
+{
+    ULONG seed;
+    LONG i;
+    LONG n;
+    LONG k;
+    LONG dist;
+
+    seed = 0x1234567UL;
+    for (i = 0; i < LT_LONG_HALF && i < len; i++) {
+        buf[i] = lt_geom_byte(&seed, 0);
+    }
+    while (i < len) {
+        n = 18L + (LONG)(lt_lcg(&seed) % 41UL);
+        dist = 1L + (LONG)(lt_lcg(&seed) % 8000UL);
+        if (dist > i) {
+            dist = i;
+        }
+        for (k = 0; k < n && i < len; k++, i++) {
+            buf[i] = buf[i - dist];
+        }
+        if (i < len) {
+            buf[i] = lt_geom_byte(&seed, 64);
+            i++;
+        }
+    }
+}
+
+static VOID
+lt_test_lh_longcodes(VOID)
+{
+    static const LONG methods[4] = { 4L, 5L, 6L, 7L };
+    struct LhBuffer *buf;
+    UBYTE *src;
+    UBYTE *comp;
+    UBYTE *back;
+    ULONG csize;
+    ULONG dsize;
+    LONG m;
+    char name[48];
+    char actual[48];
+
+    src = (UBYTE *)AllocMem((ULONG)LT_LONG_SZ, MEMF_PUBLIC | MEMF_CLEAR);
+    comp = (UBYTE *)AllocMem((ULONG)(LT_LONG_SZ + LT_LONG_SLACK),
+        MEMF_PUBLIC | MEMF_CLEAR);
+    back = (UBYTE *)AllocMem((ULONG)LT_LONG_SZ, MEMF_PUBLIC | MEMF_CLEAR);
+    buf = CreateBuffer(FALSE);
+    if (src == NULL || comp == NULL || back == NULL || buf == NULL) {
+        lt_begin((STRPTR)"lh long codes setup", (STRPTR)"buffers allocated");
+        lt_end(FALSE, (STRPTR)"allocation failed");
+        goto cleanup;
+    }
+
+    lt_fill_longcodes(src, LT_LONG_SZ);
+
+    for (m = 0; m < 4; m++) {
+        sprintf(name, "LhCompress/LhDecompress(lh%ld long codes)",
+            (long)methods[m]);
+        lt_begin((STRPTR)name, (STRPTR)"lossless round-trip, size < input");
+
+        buf->lh_Src = (APTR)src;
+        buf->lh_SrcSize = (ULONG)LT_LONG_SZ;
+        buf->lh_Dst = (APTR)comp;
+        buf->lh_DstSize = (ULONG)(LT_LONG_SZ + LT_LONG_SLACK);
+        csize = LhCompress(methods[m], buf);
+        if (csize == 0 || csize >= (ULONG)LT_LONG_SZ) {
+            sprintf(actual, "compress size=%lu", (unsigned long)csize);
+            lt_end(FALSE, (STRPTR)actual);
+            continue;
+        }
+
+        buf->lh_Src = (APTR)comp;
+        buf->lh_SrcSize = csize;
+        buf->lh_Dst = (APTR)back;
+        buf->lh_DstSize = (ULONG)LT_LONG_SZ;
+        memset(back, 0, (size_t)LT_LONG_SZ);
+        dsize = LhDecompress(methods[m], buf);
+        if (dsize != (ULONG)LT_LONG_SZ
+                || memcmp(back, src, (size_t)LT_LONG_SZ) != 0) {
+            sprintf(actual, "decode size=%lu mismatch", (unsigned long)dsize);
+            lt_end(FALSE, (STRPTR)actual);
+            continue;
+        }
+        sprintf(actual, "packed %lu of %ld, match", (unsigned long)csize,
+            (long)LT_LONG_SZ);
+        lt_end(TRUE, (STRPTR)actual);
+    }
+
+cleanup:
+    if (buf != NULL) {
+        DeleteBuffer(buf);
+    }
+    if (back != NULL) {
+        FreeMem(back, (ULONG)LT_LONG_SZ);
+    }
+    if (comp != NULL) {
+        FreeMem(comp, (ULONG)(LT_LONG_SZ + LT_LONG_SLACK));
+    }
+    if (src != NULL) {
+        FreeMem(src, (ULONG)LT_LONG_SZ);
+    }
+}
+
+/*
  * All-identical bytes at Prefs/.info sizes.  Pre-fix lh5 second pass
  * spun forever once a match was chosen near EOF (CheckSys SET lockup).
  */
@@ -2938,6 +3087,7 @@ main(int argc, char **argv)
     lt_test_charset_comment();
     lt_test_lh5_add_roundtrip();
     lt_test_lh5_hash_stress();
+    lt_test_lh_longcodes();
     lt_test_lh5_identical();
     lt_test_lh5_many_snap();
     lt_test_delete_while_writing();
